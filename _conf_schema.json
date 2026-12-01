@@ -55,11 +55,17 @@
       "step": 1
     }
   },
+  "follow_admin_only": {
+    "description": "群内关注作者仅限管理员",
+    "type": "bool",
+    "default": true,
+    "hint": "开启时，只有 Bot 管理员、发命令的群的群主或群管理员能用 /pixiv_follow。关闭后普通群成员也可操作同一个 Pixiv 账号的关注列表。"
+  },
   "extra_uids": {
     "description": "额外轮询的作者 UID",
     "type": "string",
     "default": "",
-    "hint": "逗号分隔。新关注的人如果不在关注动态里，把其 UID 填这里，或用 /pixiv_follow 添加"
+    "hint": "逗号分隔的逐作者轮询名单，不会改动 Pixiv 账号的关注列表。/pixiv_follow 会直接关注到 Pixiv 账号，不写入此项。"
   },
   "pixiv_uid": {
     "description": "你的 Pixiv UID",

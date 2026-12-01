@@ -31,6 +31,11 @@ UA = (
 PID_RE = re.compile(r"(?:artworks/|illust_id=|pid[=: ]*|^)(\d{5,12})\b", re.I)
 PIXIV_URL_RE = re.compile(r"https?://(?:www\.)?pixiv\.net/(?:artworks/|i/)?(\d{5,12})")
 URL_RE = re.compile(r"https?://[^\s，,]+")
+USER_UID_RE = re.compile(r"[1-9][0-9]{0,19}")
+USER_PROFILE_RE = re.compile(
+    r"https?://(?:www\.)?pixiv\.net/(?:[a-z]{2}(?:-[a-z]{2})?/)?users/"
+    r"([1-9][0-9]{0,19})/?(?:[?#]\S*)?", re.IGNORECASE,
+)
 
 
 @dataclass
@@ -154,6 +159,53 @@ class PixivClient:
         except Exception as exc:
             logger.warning("[pixiv] app API 失败：%s", exc)
             return None
+
+    async def follow_author(self, uid: str) -> str | None:
+        """Return a safe error message on failure, or None on Pixiv success."""
+        if not self.refresh_token:
+            return "请先在插件配置中填写 Pixiv refresh_token，网页 Cookie 不能用于这条命令。"
+
+        for attempt in range(2):
+            token = await self._app_token()
+            if not token:
+                return "Pixiv 登录失败，请检查 refresh_token 和网络。"
+            retry_auth = False
+            try:
+                async with self.session.post(
+                    "https://app-api.pixiv.net/v1/user/follow/add",
+                    data={"user_id": uid, "restrict": "public"},
+                    headers={**APP_HEADERS, "Authorization": f"Bearer {token}"},
+                    proxy=self.proxy,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as response:
+                    status = response.status
+                    payload = None
+                    if 200 <= status < 300 or status == 400:
+                        try:
+                            payload = await response.json(content_type=None)
+                        except ValueError:
+                            pass
+                    error = payload.get("error") if isinstance(payload, dict) else None
+                    if status == 400 and isinstance(error, dict):
+                        message = " ".join(str(error.get(key, "")) for key in ("message", "reason"))
+                        retry_auth = bool(re.search(r"\binvalid_(?:grant|token)\b", message, re.I))
+                    if status == 204 or (200 <= status < 300 and isinstance(payload, dict) and not error):
+                        return None
+                if attempt == 0 and (status == 401 or retry_auth):
+                    if self.access_token == token:
+                        self.access_token = ""
+                    continue
+                logger.warning("[pixiv] 关注作者 %s 失败（HTTP %s）", uid, status)
+                if status == 429:
+                    return "Pixiv 请求过于频繁，请稍后再试。"
+                if status == 401 or retry_auth:
+                    return "Pixiv 登录已失效，请检查 refresh_token。"
+                return f"Pixiv 未确认关注成功（HTTP {status}），请检查作者 UID 或稍后再试。"
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                logger.warning("[pixiv] 关注作者 %s 请求异常：%s", uid, type(exc).__name__)
+                return "未收到 Pixiv 的关注确认，请检查关注列表后再试。"
+        return "Pixiv 登录已失效，请检查 refresh_token。"
 
     async def ajax(self, path: str, params: dict | None = None) -> Any:
         url = path if path.startswith("http") else f"https://www.pixiv.net{path}"
@@ -656,22 +708,70 @@ class PixivPlugin(Star):
         self._save_state()
         await event.send(MessageChain([Plain(f"已清除作者 {uid} 的记录（{removed} 条），下轮重新检查")]))
 
+    @staticmethod
+    async def _can_follow_in_group(event: AstrMessageEvent, group_id: str) -> bool:
+        if event.is_admin():
+            return True
+        sender_id = str(event.get_sender_id() or "")
+        if not sender_id:
+            return False
+        # OneBot 优先查当前发送者，避免为每次命令拉一整份群成员列表。
+        if (
+            event.get_platform_name() == "aiocqhttp"
+            and re.fullmatch(r"[0-9]+", group_id)
+            and re.fullmatch(r"[0-9]+", sender_id)
+        ):
+            call_action = getattr(getattr(event, "bot", None), "call_action", None)
+            if callable(call_action):
+                params = {"group_id": int(group_id), "user_id": int(sender_id), "no_cache": True}
+                self_id = event.get_self_id()
+                if self_id:
+                    params["self_id"] = self_id
+                try:
+                    member = await asyncio.wait_for(call_action("get_group_member_info", **params), 5)
+                    if isinstance(member, dict) and member.get("role") in ("owner", "admin", "member"):
+                        return member["role"] in ("owner", "admin")
+                except Exception as exc:
+                    logger.debug("[pixiv] OneBot 群角色查询失败：%s", type(exc).__name__)
+        get_group = getattr(event, "get_group", None)
+        if not callable(get_group):
+            return False
+        try:
+            group = await asyncio.wait_for(get_group(), 5)
+        except Exception as exc:
+            logger.debug("[pixiv] 群权限查询失败：%s", type(exc).__name__)
+            return False
+        if group is None or str(getattr(group, "group_id", "")) != group_id:
+            return False
+        owner = str(getattr(group, "group_owner", "") or "")
+        admins = getattr(group, "group_admins", None) or []
+        return sender_id == owner or sender_id in {str(uid) for uid in admins}
+
     @filter.command("pixiv_follow")
     async def pixiv_follow(self, event: AstrMessageEvent, args: GreedyStr):
-        uid = str(args or "").strip()
-        if not uid.isdigit():
-            await event.send(MessageChain([Plain("用法：/pixiv_follow <画师uid>")]))
+        group_id = str(event.get_group_id() or "")
+        if not group_id:
+            await event.send(MessageChain([Plain("请在群聊中使用 /pixiv_follow。")]))
             return
-        raw = str(self.config.get("extra_uids") or "")
-        uids = [x for x in re.split(r"[,\s]+", raw) if x.isdigit()]
-        if uid not in uids:
-            uids.append(uid)
-        self.config["extra_uids"] = ",".join(uids)
-        try:
-            self.config.save_config()
-        except Exception as exc:
-            logger.warning("[pixiv] 保存 extra_uids 失败：%s", exc)
-        await event.send(MessageChain([Plain(f"已添加作者 {uid}，下一轮轮询会检查其最新作品")]))
+        if self.config.get("follow_admin_only", True) and not await self._can_follow_in_group(event, group_id):
+            await event.send(MessageChain([Plain("只有 Bot 管理员、该群群主或群管理员可以关注作者。")]))
+            return
+        text = str(args or "").strip()
+        profile = USER_PROFILE_RE.fullmatch(text)
+        uid = profile[1] if profile else text
+        if not USER_UID_RE.fullmatch(uid):
+            await event.send(MessageChain([Plain("用法：/pixiv_follow <画师 UID 或 Pixiv 作者主页链接>")]))
+            return
+        if self.client is None:
+            await event.send(MessageChain([Plain("插件尚未初始化。")]))
+            return
+        error = await self.client.follow_author(uid)
+        if error is not None:
+            await event.send(MessageChain([Plain(error)]))
+            return
+        await event.send(MessageChain([Plain(
+            f"已用 Bot 配置的 Pixiv 账号公开关注作者 {uid}。\nhttps://www.pixiv.net/users/{uid}"
+        )]))
 
     @filter.command("pixiv_push")
     async def pixiv_push(self, event: AstrMessageEvent):
